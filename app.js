@@ -334,7 +334,9 @@ async function play(g, lock) {
     Emu.timer = setInterval(syncSram, 10000);
     Emu.fpsLast = [M.frames, performance.now()];
     clearInterval(Emu.fpsT); Emu.fpsT = setInterval(fpsTick, 1000);
-    Codes.attach([files['/system/sk.bin'], rom]);
+    // locked onto S&K, the S&K cartridge's code runs (S3&K); other lock-ons (Sonic 2, Blue Sphere) run different code
+    Codes.attach(lock ? (g.kind === 's3' ? [files['/system/sk.bin']] : []) : [rom]);
+    Levels.attach(g, lock, Codes.family());
     Instr.attach();
     toast(lock ? 'Locked onto Sonic & Knuckles' : 'Ready');
   } catch (e) {
@@ -647,7 +649,104 @@ const Codes = (() => {
     seq.push(idx); if (seq.length > KONAMI.length) seq.shift();
     if (seq.length === KONAMI.length && seq.every((v, i) => v === KONAMI[i])) { seq = []; give(); }
   }
-  return {attach, input};
+  return {attach, input, family: () => !!shield};
+})();
+
+/* ---------------- level skip + level select (Sonic 3 / S&K / S3&K) ----------------
+   Mirrors the game's own StartNewLevel routine and, when moving forward, its SaveGame
+   routine (save slot + SRAM with checksum), using addresses from the S3&K disassembly. */
+const Levels = (() => {
+  const R = {gameMode: 0xFFF600, zoneAct: 0xFFFE10, apparent: 0xFFEE4E, restart: 0xFFFE02, starpost: 0xFFFE2A, bonusEntry: 0xFFFE48,
+    playerMode: 0xFFFF08, skAlone: 0xFFFFAE, lives: 0xFFFE12, chaos: 0xFFFFB0, superEm: 0xFFFFB1, specialRings: 0xFFFF92};
+  const NAMES = {0: 'Angel Island', 1: 'Hydrocity', 2: 'Marble Garden', 3: 'Carnival Night', 4: 'Flying Battery', 5: 'IceCap', 6: 'Launch Base',
+    7: 'Mushroom Hill', 8: 'Sandopolis', 9: 'Lava Reef', 10: 'Sky Sanctuary', 11: 'Death Egg', 12: 'The Doomsday'};
+  const label = za => za === 0x1600 ? 'Lava Reef · Boss act' : za === 0x1601 ? 'Hidden Palace' : `${NAMES[za >> 8] || 'Zone ' + (za >> 8)} · Act ${(za & 0xFF) + 1}`;
+  const S3_ZONES = [0x000, 0x001, 0x100, 0x101, 0x200, 0x201, 0x300, 0x301, 0x500, 0x501, 0x600, 0x601];
+  const SK_ZONES = [0x700, 0x701, 0x400, 0x401, 0x800, 0x801, 0x900, 0x901];
+  const ENDGAME = {sonic: [0x1600, 0x1601, 0xA00, 0xB00, 0xB01, 0xC00], tails: [0x1600, 0x1601, 0xA00, 0xB00, 0xB01], knux: [0x1601, 0xA01]};
+  // S3&K SaveGame_NextLevel, indexed zone*2+act
+  const NEXT_SK = [1,1, 2,2, 3,3, 4,4, 8,8, 5,5, 6,6, 7,7, 9,9, 10,10, 12,12, 13,13, 14,14, 0,0, 0,0, 0,0, 0,0, 0,0, 0,0, 0,0, 0,0, 0,0, 10,11, 13,0];
+  const NEXT_S3 = [1, 2, 3, 5, 5, 6, 7];
+  const SAVE = {sk: {ptr: 0xFFE660, data: 0xFFE6AC, words: 42, sram: [0x0281, 0x032D]}, s3: {ptr: 0xFFE6B8, data: 0xFFE6CC, words: 26, sram: [0x0169, 0x01F5]}};
+  let mode = null; // 'full' | 's3' | 'sk' | null
+  function attach(g, lock, family) {
+    mode = !family ? null : g.kind === 's3k' || (lock && g.kind === 's3') ? 'full' : g.kind === 's3' ? 's3' : g.kind === 'sk' ? 'sk' : 'full';
+  }
+  const M = () => Emu.M;
+  const inLevel = () => M() && M().r8(R.gameMode) === 0x0C;
+  const charKey = () => { const p = M().r16(R.playerMode); return p === 3 ? 'knux' : p === 2 ? 'tails' : 'sonic'; };
+  function route() {
+    if (!mode || !M()) return [];
+    if (mode === 's3') return S3_ZONES;
+    const tail = ENDGAME[charKey()];
+    if (mode === 'sk') return [...SK_ZONES, ...tail];
+    return [...S3_ZONES, ...SK_ZONES, ...tail];
+  }
+  const current = () => M().r16(R.zoneAct);
+  function next() { const r = route(), i = r.indexOf(current()); return i >= 0 && i < r.length - 1 ? r[i + 1] : null; }
+  // ---- saving, as the game's SaveGame would after beating the act before `target`
+  function writeSave(kind) {
+    const m = M(), sv = SAVE[kind], sram = m.sramView(); if (!sram) return;
+    let ck = 0; const words = [];
+    for (let i = 0; i < sv.words - 1; i++) { const w = m.r16(sv.data + i * 2); words.push(w); ck ^= w; const c = ck & 1; ck >>>= 1; if (c) ck ^= 0x8810; }
+    m.w16(sv.data + (sv.words - 1) * 2, ck); words.push(ck);
+    for (const base of sv.sram) words.forEach((w, i) => { sram[(base + i * 4) & 0xFFFF] = w >> 8; sram[(base + i * 4 + 2) & 0xFFFF] = w & 0xFF; });
+  }
+  function saveProgress(target) {
+    const m = M(), r = route(), ti = r.indexOf(target);
+    if (ti <= 0) return false;
+    const prev = r[ti - 1]; if ((prev >> 8) === (target >> 8)) return false;   // same zone: nothing new to save
+    if (mode === 'full') {
+      if (m.r16(R.skAlone)) return false;
+      const slot = m.r32(SAVE.sk.ptr); if (!slot) return false;
+      let code = NEXT_SK[((prev >> 8) * 2 + (prev & 1))] || 0; if (!code) return false;
+      const cur = m.r8(slot + 3);
+      if (code <= cur && !(m.r8(slot) & 3)) return false;                     // never move a save backwards
+      if ((m.r8(slot) & 3) && code < cur) return false;
+      if (m.r8(slot) & 3) m.w8(slot, m.r8(slot) & 0xFC);
+      m.w8(slot + 3, code);
+      const pm = m.r16(R.playerMode), chaos = m.r8(R.chaos), sup = m.r8(R.superEm);
+      const done = pm === 3 ? code >= 0xC : pm === 2 ? code >= 0xD : (code > 0xD || (code === 0xD && chaos < 7));
+      if (done) m.w8(slot, chaos < 7 ? 1 : sup < 7 ? 2 : 3);
+      m.w16(slot + 4, 0);
+      const lives = Math.min(99, m.r8(R.lives)); m.w8(slot + 8, lives); m.w8(R.lives, lives);
+      writeSave('sk'); m.w32(R.specialRings, 0);
+      return true;
+    }
+    if (mode === 's3') {
+      if (!(prev & 0xFF)) return false;
+      const slot = m.r32(SAVE.s3.ptr); if (!slot) return false;
+      const code = NEXT_S3[prev >> 8]; if (code === undefined || m.r8(slot + 3) > 6 || code <= m.r8(slot + 3)) return false;
+      m.w8(slot + 3, code); m.w8(slot + 7, 0); m.w8(slot + 1, 0);
+      writeSave('s3'); m.w32(R.specialRings, 0);
+      return true;
+    }
+    return false;
+  }
+  function go(target) {
+    const m = M(); if (!m || !inLevel()) { toast('Level skip works while you’re in a level'); return false; }
+    const saved = saveProgress(target);
+    m.w16(R.zoneAct, target); m.w16(R.apparent, target);           // StartNewLevel
+    m.w16(R.restart, 1); m.w8(R.starpost, 0); m.w8(R.bonusEntry, 0);
+    if (saved) syncSram();
+    toast(label(target) + (saved ? ' · progress saved' : ''));
+    return true;
+  }
+  function html() {
+    if (!inLevel()) return '<p class="sub">Start a level first: skipping and level select work while you’re playing a zone, not on menus, special stages or bonus stages.</p>';
+    const r = route(), cur = current(), nx = next(), who = {sonic: 'Sonic', tails: 'Tails', knux: 'Knuckles'}[charKey()];
+    const zones = []; for (const za of r) { const z = za === 0x1600 || za === 0x1601 ? 'lrz' : za >> 8; let g = zones.find(x => x.z === z); if (!g) zones.push(g = {z, acts: []}); g.acts.push(za); }
+    return `<div class="list" style="margin-bottom:12px"><button class="item" data-lv="next" ${nx === null ? 'disabled' : ''}>${I.play}<span>Skip to next act<small>${nx === null ? 'You’re at the end of the route' : 'Next: ' + esc(label(nx))}</small></span></button></div>
+      <p class="sub" style="margin:0 0 8px">Level select · ${esc(who)}’s route${mode === 's3' ? ' · Sonic 3' : mode === 'sk' ? ' · Sonic & Knuckles' : ''}. Moving forward saves your progress as if you beat the levels in between.</p>
+      <div class="lvl">${zones.map(g => `<div class="lz"><b>${esc(g.z === 'lrz' ? 'Lava Reef finale' : NAMES[g.z])}</b><div class="la">${g.acts.map(za => `<button data-lv="${za}" aria-pressed="${za === cur}">${esc(za === 0x1600 ? 'Boss' : za === 0x1601 ? 'Hidden Palace' : 'Act ' + ((za & 0xFF) + 1))}</button>`).join('')}</div></div>`).join('')}</div>`;
+  }
+  function click(e) {
+    const b = e.target.closest('[data-lv]'); if (!b) return false;
+    const t = b.dataset.lv === 'next' ? next() : +b.dataset.lv;
+    if (t !== null && go(t)) closeSheet();
+    return true;
+  }
+  return {attach, get on() { return !!mode; }, html, click};
 })();
 
 /* ---------------- instruments drawer ---------------- */
@@ -860,7 +959,8 @@ let gameTab = 'states';
 async function gameMenu() {
   if (!Emu.M) return;
   pause(true);
-  const tabs = [['states', 'States'], ['display', 'Display'], ['controls', 'Controls'], ['system', 'System']];
+  const tabs = [['states', 'States'], ...(Levels.on ? [['level', 'Level']] : []), ['display', 'Display'], ['controls', 'Controls'], ['system', 'System']];
+  if (gameTab === 'level' && !Levels.on) gameTab = 'states';
   let body = '';
   if (gameTab === 'states') {
     const k = keyOf(); const rows = [];
@@ -869,13 +969,14 @@ async function gameMenu() {
     body = `<p class="sub">Quick save: ${q ? esc(ago(q.t)) : 'empty'} — use the top-bar buttons. Saving over a used slot needs a second tap.</p>
       <div class="slots">${rows.map(([i, s]) => `<div class="slot"><div class="th" ${s && s.png ? `style="background-image:url(${blobUrl(s.png)})"` : ''}>${s ? '' : 'Empty'}</div>
       <div class="in"><b>Slot ${i}</b><span>${s ? (s.engine === ENGINE ? esc(ago(s.t)) : 'Old engine') : ''}</span><div class="acts"><button data-sv="${i}" ${s ? 'data-used="1"' : ''}>Save</button><button data-ld="${i}" ${s && s.engine === ENGINE ? '' : 'disabled'}>Load</button></div></div></div>`).join('')}</div>`;
-  } else body = gameTab === 'display' ? displayHTML(true) : gameTab === 'controls' ? controlsHTML(true) : systemHTML(true);
+  } else body = gameTab === 'level' ? Levels.html() : gameTab === 'display' ? displayHTML(true) : gameTab === 'controls' ? controlsHTML(true) : systemHTML(true);
   const el = sheet(`<h3>${esc(Emu.g.name)}${Emu.lock ? ' + S&amp;K' : ''}</h3><p class="sub">Paused</p>
     <div class="tabs" role="tablist">${tabs.map(([k, l]) => `<button role="tab" data-tab="${k}" aria-selected="${k === gameTab}">${l}</button>`).join('')}</div><div>${body}</div>
     <div class="row" style="margin-top:16px"><button class="btn red" data-act="resume" style="flex:1">Resume</button></div>`, () => { waitMap = null; pause(false); });
   el.querySelector('.tabs').addEventListener('click', e => { const t = e.target.closest('[data-tab]'); if (t) { gameTab = t.dataset.tab; waitMap = null; gameMenu(); } });
   el.addEventListener('click', async e => {
     if (e.target.closest('[data-act=resume]')) return closeSheet();
+    if (gameTab === 'level' && Levels.click(e)) return;
     const sv = e.target.closest('[data-sv]');
     if (sv) {
       if (sv.dataset.used && !sv.dataset.sure) { sv.dataset.sure = 1; sv.textContent = 'Overwrite?'; sv.classList.add('sv'); return; }

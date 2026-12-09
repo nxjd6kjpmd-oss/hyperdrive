@@ -320,6 +320,7 @@ class Engine {
   }
   getSram() { const p = this.E.retro_get_memory_data(0), n = this.E.retro_get_memory_size(0); return p && n ? new Uint8Array(this.mem.buffer, p, n).slice() : null; }
   setSram(d) { const p = this.E.retro_get_memory_data(0), n = this.E.retro_get_memory_size(0); if (p && n) new Uint8Array(this.mem.buffer, p, n).set(d.subarray(0, n)); }
+  sramView() { const p = this.E.retro_get_memory_data(0); return p ? new Uint8Array(this.mem.buffer, p, 0x10000) : null; } // full 64 KB; the core's size call trims unused bytes
   reset() { this.E.retro_reset(); this.rwPrev = null; }
   /* ----- rewind ----- */
   setRewind(on, every, budgetMB) { this.rwOn = on; this.rwEvery = every; this.rwBudget = budgetMB << 20; if (!on) { this.rwRing = []; this.rwBytes = 0; this.rwPrev = null; } }
