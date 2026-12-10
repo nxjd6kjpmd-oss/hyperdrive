@@ -103,12 +103,107 @@ async function hashId(d) {
   catch (e) { let h = 2166136261; for (let i = 0; i < d.length; i += 7) { h ^= d[i]; h = Math.imul(h, 16777619); } return (h >>> 0).toString(16) + d.length.toString(16); }
 }
 const LIVERY = ['#c8102e','#1f4fd1','#c99a2e','#1d9a5b','#7a3cc9','#e86a17','#0e8a9a','#b8327a'];
+/* ---- disc import: CHD, CUE+BIN, ISO (+WAV), or a zip of those; streamed into storage ---- */
+const DISC_MAIN = ['chd', 'cue', 'iso'], DISC_PART = ['bin', 'wav', 'img', 'iso', 'chd', 'cue'];
+const extOf = n => (n.split('.').pop() || '').toLowerCase();
+const baseOf = n => n.replace(/\.[^.]+$/, '');
+async function zipIndex(file) {      // read only the zip's directory, never the whole file
+  const tailLen = Math.min(file.size, 65557), tail = new Uint8Array(await file.slice(file.size - tailLen).arrayBuffer()), tv = new DataView(tail.buffer);
+  let e = -1; for (let i = tail.length - 22; i >= 0; i--) if (tv.getUint32(i, true) === 0x06054b50) { e = i; break; }
+  if (e < 0) throw new Error('Not a readable zip');
+  const n = tv.getUint16(e + 10, true), cdSize = tv.getUint32(e + 12, true), cdOff = tv.getUint32(e + 16, true);
+  const cd = new Uint8Array(await file.slice(cdOff, cdOff + cdSize).arrayBuffer()), v = new DataView(cd.buffer), out = [];
+  for (let i = 0, p = 0; i < n && v.getUint32(p, true) === 0x02014b50; i++) {
+    const method = v.getUint16(p + 10, true), csize = v.getUint32(p + 20, true), usize = v.getUint32(p + 24, true);
+    const nl = v.getUint16(p + 28, true), xl = v.getUint16(p + 30, true), cl = v.getUint16(p + 32, true), lo = v.getUint32(p + 42, true);
+    const name = new TextDecoder().decode(cd.subarray(p + 46, p + 46 + nl)); p += 46 + nl + xl + cl;
+    if (name.endsWith('/') || (method !== 0 && method !== 8)) continue;
+    out.push({name: name.split('/').pop(), method, csize, usize, lo});
+  }
+  for (const it of out) { const h = new DataView(await file.slice(it.lo, it.lo + 30).arrayBuffer()); it.start = it.lo + 30 + h.getUint16(26, true) + h.getUint16(28, true); }
+  return out;
+}
+function cueFiles(text) { const out = []; for (const m of text.matchAll(/^\s*FILE\s+(?:"([^"]+)"|(\S+))/gmi)) out.push((m[1] || m[2]).split(/[\\/]/).pop()); return out; }
+function progressSheet(title) {
+  const el = sheet(`<h3>${esc(title)}</h3><p class="sub" id="impSub">Copying into Hyperdrive’s storage…</p><div class="pbar"><i id="impBar"></i></div><p class="sub" style="margin-top:10px">Keep Hyperdrive open until this finishes.</p>`);
+  sheetClose = null;
+  return {set: (p, t) => { const b = el.querySelector('#impBar'); if (b) b.style.width = Math.round(p * 100) + '%'; if (t) el.querySelector('#impSub').textContent = t; }};
+}
+async function storeDisc(disc, ui) {
+  const id = disc.id;
+  let storage = 'idb';
+  if (await HDEngine.opfs().catch(() => false)) {
+    await HDEngine.importDisc({id, items: disc.items}, p => ui.set(p, `${Math.round(p * 100)}% · ${(disc.size / 1048576).toFixed(0)} MB`));
+    storage = 'opfs';
+  } else {
+    let i = 0;
+    for (const it of disc.items) {
+      const blob = it.deflate ? await new Response(it.blob.stream().pipeThrough(new DecompressionStream('deflate-raw'))).blob() : it.blob;
+      await DB.put('files', `disc:${id}:${it.name}`, blob); ui.set(++i / disc.items.length);
+    }
+  }
+  const tags = (baseOf(disc.main).match(/\(([^)]*)\)/g) || []).join(' ');
+  const g = {id, type: 'cd', file: disc.main, files: disc.items.map(x => x.name), storage, ext: extOf(disc.main), kind: null,
+    name: baseOf(disc.main).replace(/\s*[\(\[][^\)\]]*[\)\]]/g, '').replace(/_/g, ' ').trim() || 'Untitled disc',
+    region: /USA|Americas/i.test(tags) ? 'US' : /Japan/i.test(tags) ? 'JP' : /Europe/i.test(tags) ? 'EU' : '',
+    size: disc.size, added: Date.now(), played: 0, color: LIVERY[parseInt(id.slice(0, 4), 16) % LIVERY.length]};
+  await DB.put('games', id, g);
+}
+async function discsFrom(files) {          // group the picked files (or one zip's entries) into discs
+  const parts = files.map(f => ({name: f.name, blob: f.blob || f, size: f.size, deflate: !!f.deflate, usize: f.usize || f.size}));
+  const byName = new Map(parts.map(p => [p.name.toLowerCase(), p])), used = new Set(), discs = [], problems = [];
+  for (const p of parts) {
+    const ext = extOf(p.name);
+    if (ext === 'cue') {
+      const text = p.deflate ? await new Response(p.blob.stream().pipeThrough(new DecompressionStream('deflate-raw'))).text() : await p.blob.text();
+      const need = cueFiles(text), items = [p], missing = [];
+      for (const n of need) { const q = byName.get(n.toLowerCase()); if (q) { items.push(q); used.add(q); } else missing.push(n); }
+      used.add(p);
+      if (missing.length) problems.push(`${p.name} is missing ${missing.join(', ')}`); else discs.push({main: p.name, items});
+    }
+  }
+  for (const p of parts) {
+    if (used.has(p)) continue;
+    const ext = extOf(p.name);
+    if (ext === 'chd') { discs.push({main: p.name, items: [p]}); used.add(p); }
+    else if (ext === 'iso') {
+      const tracks = parts.filter(q => q !== p && !used.has(q) && extOf(q.name) === 'wav' && q.name.toLowerCase().startsWith(baseOf(p.name).toLowerCase()));
+      tracks.forEach(t => used.add(t)); used.add(p); discs.push({main: p.name, items: [p, ...tracks]});
+    }
+  }
+  for (const d of discs) { d.size = d.items.reduce((a, x) => a + (x.usize || x.size), 0); d.id = await hashId(new TextEncoder().encode(d.main.toLowerCase() + ':' + d.size)); }
+  return {discs, rest: parts.filter(p => !used.has(p)), problems};
+}
 async function importFiles(files) {
-  let added = 0, skipped = 0;
+  let added = 0, skipped = 0; const notes = [];
+  // zips: discs inside are streamed; cartridge zips are small and unpacked in memory as before
+  const loose = [];
   for (const f of files) {
+    if (extOf(f.name) !== 'zip') { loose.push(f); continue; }
     try {
+      const idx = await zipIndex(f);
+      if (idx.some(e => DISC_MAIN.includes(extOf(e.name)))) {
+        const entries = idx.filter(e => DISC_PART.includes(extOf(e.name))).map(e => ({name: e.name, blob: f.slice(e.start, e.start + e.csize), size: e.csize, usize: e.usize, deflate: e.method === 8}));
+        const r = await discsFrom(entries); notes.push(...r.problems);
+        for (const d of r.discs) { if (await DB.get('games', d.id)) { skipped++; continue; } const ui = progressSheet('Importing ' + baseOf(d.main)); await storeDisc(d, ui); closeSheet(true); added++; }
+      } else loose.push(f);
+    } catch (e) { skipped++; notes.push(f.name + ': ' + (e.message || e)); }
+  }
+  const {discs, rest, problems} = await discsFrom(loose.filter(f => extOf(f.name) !== 'zip'));
+  notes.push(...problems);
+  for (const d of discs) {
+    try {
+      if (await DB.get('games', d.id)) { skipped++; continue; }
+      const ui = progressSheet('Importing ' + baseOf(d.main)); await storeDisc(d, ui); closeSheet(true); added++;
+    } catch (e) { closeSheet(true); skipped++; notes.push(d.main + ': ' + (e.message || e)); }
+  }
+  const carts = [...rest.map(p => p.blob), ...loose.filter(f => extOf(f.name) === 'zip')];
+  for (const f of carts) {
+    try {
+      if (DISC_PART.includes(extOf(f.name)) && f.size > 0xA00000) { skipped++; notes.push(`${f.name} looks like a CD track — add its .cue file too`); continue; }
+      if (extOf(f.name) === 'wav') { skipped++; continue; }
       const buf = await f.arrayBuffer();
-      const ext = f.name.split('.').pop().toLowerCase();
+      const ext = extOf(f.name);
       const items = ext === 'zip' ? await unzip(buf) : [{name: f.name, data: new Uint8Array(buf)}];
       if (!items.length) { skipped++; continue; }
       for (const it of items) {
@@ -126,7 +221,8 @@ async function importFiles(files) {
       }
     } catch (e) { skipped++; }
   }
-  if (added || skipped) toast(added ? `Added ${added} game${added > 1 ? 's' : ''}${skipped ? `, skipped ${skipped}` : ''}` : 'Nothing new to add');
+  if (notes.length) sheet(`<h3>Some files weren’t added</h3><div class="list">${notes.map(n => `<p class="sub" style="margin:0">${esc(n)}</p>`).join('')}</div><div class="row" style="margin-top:14px"><button class="btn red" data-x style="flex:1">OK</button></div>`).querySelector('[data-x]').onclick = () => closeSheet();
+  else if (added || skipped) toast(added ? `Added ${added} game${added > 1 ? 's' : ''}${skipped ? `, skipped ${skipped}` : ''}` : 'Nothing new to add');
   renderLib();
 }
 $('#pick').addEventListener('change', e => { importFiles([...e.target.files]); e.target.value = ''; });
@@ -137,12 +233,12 @@ document.addEventListener('drop', e => { e.preventDefault(); if (!Emu.M && e.dat
 const urls = [];
 const blobUrl = b => { const u = URL.createObjectURL(b); urls.push(u); return u; };
 const ago = t => { if (!t) return 'Never played'; const s = (Date.now() - t) / 1000; return s < 60 ? 'Just now' : s < 3600 ? `${Math.floor(s / 60)} min ago` : s < 86400 ? `${Math.floor(s / 3600)} h ago` : `${Math.floor(s / 86400)} d ago`; };
-const kindTag = g => g.kind === 's3k' ? '<i class="s3">S3&amp;K</i>' : g.id === S.lockId ? '<i class="lk">Lock-on</i>' : '';
+const kindTag = g => g.type === 'cd' ? '<i class="cdt">CD</i>' : g.kind === 's3k' ? '<i class="s3">S3&amp;K</i>' : g.id === S.lockId ? '<i class="lk">Lock-on</i>' : '';
 const canLock = g => S.lockId && g.id !== S.lockId && g.kind !== 'sk' && g.kind !== 's3k';
 let GAMES = [];
 function cartHTML(g) {
   const art = g.shot ? `<div class="art" style="background-image:url(${blobUrl(g.shot)})"></div>` : `<div class="art gen"><b>${esc(g.name)}</b></div>`;
-  return `<div class="cart" data-id="${esc(g.id)}" role="button" tabindex="0" aria-label="Play ${esc(g.name)}">
+  return `<div class="cart${g.type === 'cd' ? ' cd' : ''}" data-id="${esc(g.id)}" role="button" tabindex="0" aria-label="Play ${esc(g.name)}">
     <div class="shell"><div class="label" style="--lc:${esc(g.color)}">${art}
       <div class="strip"><span class="t">${esc(g.name)}</span><span class="m">${g.region ? `<i>${esc(g.region)}</i>` : ''}${kindTag(g)}<span>${esc(ago(g.played))}</span></span></div></div></div>
     <button class="more" data-more="${esc(g.id)}" aria-label="Options for ${esc(g.name)}"><svg viewBox="0 0 24 24" fill="currentColor"><circle cx="5" cy="12" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="19" cy="12" r="2"/></svg></button></div>`;
@@ -175,7 +271,7 @@ async function renderLib() {
       ${lockable ? `<button class="btn" data-play="${esc(last.id)}" data-lock="${last.lastLock ? 0 : 1}">${last.lastLock ? 'Play without lock-on' : 'Play locked onto S&amp;K'}</button>` : ''}
       <button class="btn ghost" data-more="${esc(last.id)}">Options</button></div></div></section>`;
   }
-  h += `<div class="shelf-h"><h3>Cartridges</h3><span>${GAMES.length} game${GAMES.length > 1 ? 's' : ''}</span></div><div class="grid">${GAMES.map(cartHTML).join('')}</div>`;
+  h += `<div class="shelf-h"><h3>${GAMES.some(x => x.type === 'cd') ? 'Library' : 'Cartridges'}</h3><span>${GAMES.length} game${GAMES.length > 1 ? 's' : ''}</span></div><div class="grid">${GAMES.map(cartHTML).join('')}</div>`;
   el.innerHTML = h;
 }
 const findGame = id => GAMES.find(g => g.id === id);
@@ -222,15 +318,15 @@ async function gameSheet(g) {
   const hasSram = !!(await DB.get('sram', g.id));
   const lockG = S.lockId && findGame(S.lockId);
   const el = sheet(`<h3>${esc(g.name)}</h3>
-    <p class="sub">${esc(g.file)} · ${(g.size / 1048576).toFixed(g.size < 1048576 ? 2 : 1)} MB${g.region ? ' · ' + esc(g.region) : ''}${g.kind === 's3k' ? ' · Combined Sonic 3 & Knuckles dump, runs as-is' : ''}</p>
+    <p class="sub">${esc(g.file)}${g.type === 'cd' ? ` (${(g.files || []).length} file${(g.files || []).length > 1 ? 's' : ''})` : ''} · ${(g.size / 1048576).toFixed(g.size < 1048576 ? 2 : 1)} MB${g.region ? ' · ' + esc(g.region) : ''}${g.kind === 's3k' ? ' · Combined Sonic 3 & Knuckles dump, runs as-is' : ''}</p>
     <div class="list">
       <button class="item" data-a="play">${I.play}Play</button>
       ${canLock(g) ? `<button class="item" data-a="lock">${I.lock}<span>Play locked onto ${esc(lockG.name)}<small>${g.kind === 's3' ? 'Sonic 3 & Knuckles: the full combined game' : g.kind === 's2' ? 'Knuckles in Sonic 2 — also needs the Sonic 2 patch ROM in Settings' : 'Other games show the "no way" screen, or Blue Sphere'}</small></span></button>` : ''}
       ${g.kind === 'sk' ? `<button class="item" data-a="setlock">${I.lock}<span>${g.id === S.lockId ? 'This is your lock-on cartridge' : 'Use as lock-on cartridge'}<small>Lets you play Sonic 3 or Sonic 2 locked onto it</small></span></button>` : ''}
       <button class="item" data-a="rename">${I.edit}Rename</button>
-      ${hasSram && DL ? `<button class="item" data-a="export">${I.down}<span>Export battery save<small>Downloads a .srm file</small></span></button>` : ''}
-      <label class="item">${I.up}<span>Import battery save<small>Use a .srm from another emulator</small></span><input type="file" class="hide" data-a="import"></label>
-      <button class="item danger" data-a="del">${I.trash}<span>Delete game<small>Removes the ROM, battery save and save states</small></span></button>
+      ${hasSram && DL && g.type !== 'cd' ? `<button class="item" data-a="export">${I.down}<span>Export battery save<small>Downloads a .srm file</small></span></button>` : ''}
+      ${g.type === 'cd' ? '' : `<label class="item">${I.up}<span>Import battery save<small>Use a .srm from another emulator</small></span><input type="file" class="hide" data-a="import"></label>`}
+      <button class="item danger" data-a="del">${I.trash}<span>Delete game<small>${g.type === 'cd' ? 'Removes the disc, its backup RAM and save states' : 'Removes the ROM, battery save and save states'}</small></span></button>
     </div>`);
   el.addEventListener('click', async e => {
     const a = e.target.closest('[data-a]')?.dataset.a;
@@ -251,13 +347,17 @@ async function gameSheet(g) {
       const it = e.target.closest('[data-a]');
       if (!it.dataset.sure) { it.dataset.sure = 1; it.querySelector('span').firstChild.textContent = 'Tap again to delete'; return; }
       for (const s of ['games', 'roms', 'sram']) await DB.del(s, g.id);
+      if (g.type === 'cd') {
+        if (g.storage === 'opfs') try { const root = await navigator.storage.getDirectory(); await (await root.getDirectoryHandle('discs')).removeEntry(g.id, {recursive: true}); } catch (err) {}
+        else for (const n of g.files || []) await DB.del('files', `disc:${g.id}:${n}`);
+      }
       await DB.del('sram', g.id + '-sk');
       for (const k of await DB.keys('states')) if (String(k).startsWith(g.id)) await DB.del('states', k);
       if (S.lockId === g.id) { S.lockId = null; saveS(); }
       closeSheet(); renderLib(); toast('Deleted');
     }
   });
-  el.querySelector('[data-a=import]').addEventListener('change', async e => {
+  el.querySelector('[data-a=import]')?.addEventListener('change', async e => {
     const f = e.target.files[0]; if (!f) return;
     await DB.put('sram', g.id, new Uint8Array(await f.arrayBuffer())); closeSheet(); toast('Battery save imported');
   });
@@ -297,37 +397,68 @@ function applyEngineSettings() {
   M.setLatency(S.audio === 'stable' ? 0.14 : 0.08);
   M.setRewind(S.rewind !== 'off', S.rewind === 'long' ? 2 : 4, S.rewind === 'long' ? 64 : 32);
 }
+const BIOS = [['U', 'US', 'Sega CD (Americas)'], ['E', 'Europe', 'Mega-CD (Europe)'], ['J', 'Japan', 'Mega-CD (Japan)']];
+async function biosFiles() {
+  const out = {}; for (const [k] of BIOS) { const d = await DB.get('files', 'bios:' + k); if (d) out['/system/bios_CD_' + k + '.bin'] = d; }
+  return out;
+}
+async function discBoot(g) {
+  if (g.storage === 'opfs') return {id: g.id, files: g.files.map(name => ({name}))};
+  const files = [];
+  for (const name of g.files) { const b = await DB.get('files', `disc:${g.id}:${name}`); if (!b) throw new Error('Part of this disc is missing from storage. Delete it and add it again.'); files.push({name, data: await b.arrayBuffer()}); }
+  return {id: g.id, files};
+}
 async function play(g, lock) {
   if (!g || Emu.M) return;
   ensureAudio();
   closeSheet(true);
+  const cd = g.type === 'cd';
   $('#lib').classList.add('hide'); $('#play').classList.remove('hide');
   $('#ttl').textContent = g.name + (lock ? ' + S&K' : '');
-  const bootEl = $('#boot'); bootEl.classList.remove('hide'); bootEl.innerHTML = BOOT_LOGO + '<p id="bootMsg">Slotting cartridge…</p>';
-  Emu.g = g; Emu.lock = !!lock; Emu.paused = false; Emu.ff = Emu.rw = false;
+  const bootEl = $('#boot'); bootEl.classList.remove('hide'); bootEl.innerHTML = BOOT_LOGO + `<p id="bootMsg">${cd ? 'Spinning up the disc…' : 'Slotting cartridge…'}</p>`;
+  Emu.g = g; Emu.lock = !!lock && !cd; Emu.paused = false; Emu.ff = Emu.rw = false;
   layoutPad();
   try {
     if (typeof HDEngine !== 'function') throw new Error('The emulator engine did not load.');
-    const rom = await DB.get('roms', g.id);
-    if (!rom) throw new Error('This ROM is missing from storage. Delete it and add it again.');
-    const files = {};
-    if (lock) {
-      const sk = await DB.get('roms', S.lockId), sk2 = await DB.get('files', 'sk2chip');
-      if (!sk) throw new Error('The lock-on cartridge is missing.');
-      files['/system/sk.bin'] = sk; if (sk2) files['/system/sk2chip.bin'] = sk2;
+    let rom = null, files = {}, disc = null, path, sram = null;
+    const vars = coreVars();
+    if (cd) {
+      files = await biosFiles();
+      if (!Object.keys(files).length) throw new Error('Sega CD games need the console’s BIOS. Add yours in Settings → System → Sega CD BIOS.');
+      const want = ({US: 'U', EU: 'E', JP: 'J'})[S.region !== 'auto' ? ({'ntsc-u': 'US', pal: 'EU', 'ntsc-j': 'JP'})[S.region] : g.region];
+      const wb = BIOS.find(b => b[0] === want);
+      if (wb && !files['/system/bios_CD_' + want + '.bin']) throw new Error(`This disc needs the ${wb[2]} BIOS. Add it in Settings → System → Sega CD BIOS.`);
+      const brm = await DB.get('sram', keyOf());
+      if (brm && typeof brm === 'object' && !(brm instanceof Uint8Array)) for (const [n, d] of Object.entries(brm)) files['/saves/' + n] = d;
+      disc = await discBoot(g); path = '/disc/' + g.file;
+      Object.assign(vars, {genesis_plus_gx_system_bram: 'per game', genesis_plus_gx_cart_size: 'disabled', genesis_plus_gx_system_hw: 'auto'});
+    } else {
+      rom = await DB.get('roms', g.id);
+      if (!rom) throw new Error('This ROM is missing from storage. Delete it and add it again.');
+      if (lock) {
+        const sk = await DB.get('roms', S.lockId), sk2 = await DB.get('files', 'sk2chip');
+        if (!sk) throw new Error('The lock-on cartridge is missing.');
+        files['/system/sk.bin'] = sk; if (sk2) files['/system/sk2chip.bin'] = sk2;
+      }
+      path = '/g' + g.id + (lock ? '-sk' : '') + '.' + g.ext;
+      sram = await DB.get('sram', keyOf());
     }
     bootMsg('Warming up the 68000…');
-    await HDEngine.compile(CORE_URL);
-    bootMsg('Slotting cartridge…');
+    await HDEngine.compile();
+    bootMsg(cd ? 'Spinning up the disc…' : 'Slotting cartridge…');
     const cv = document.createElement('canvas'); cv.id = 'cv'; $('#screen').prepend(cv);
     const M = new HDEngine(cv); Emu.M = M;
     M.onError = e => { toast('The emulator stopped: ' + (e.message || e)); };
-    const sram = await DB.get('sram', keyOf());
-    await M.boot({rom, path: '/g' + g.id + (lock ? '-sk' : '') + '.' + g.ext, files, vars: coreVars(), device: padDevice(), sram});
+    try { await M.boot({rom, path, files, vars, device: padDevice(), sram, disc}); }
+    catch (e) {
+      if (!cd) throw e;
+      const have = BIOS.filter(([k]) => files['/system/bios_CD_' + k + '.bin']).map(b => b[1]).join(', ');
+      throw new Error(`This disc wouldn’t start. Check that you have the Sega CD BIOS for its region (you have: ${have || 'none'}), and that every file of the disc was imported.`);
+    }
     await M.startAudio(ensureAudio());
     applyEngineSettings();
-    Emu.sramSig = sig(M.getSram());
-    if (Emu.paused) {} else M.start();
+    Emu.sramSig = cd ? sigObj(await M.brams()) : sig(await M.getSram());
+    if (!Emu.paused) M.start();
     bootEl.classList.add('hide');
     requestAnimationFrame(layoutPad);
     g.played = Date.now(); g.lastLock = !!lock; DB.put('games', g.id, g);
@@ -335,7 +466,7 @@ async function play(g, lock) {
     Emu.fpsLast = [M.frames, performance.now()];
     clearInterval(Emu.fpsT); Emu.fpsT = setInterval(fpsTick, 1000);
     // locked onto S&K, the S&K cartridge's code runs (S3&K); other lock-ons (Sonic 2, Blue Sphere) run different code
-    Codes.attach(lock ? (g.kind === 's3' ? [files['/system/sk.bin']] : []) : [rom]);
+    Codes.attach(cd ? [] : lock ? (g.kind === 's3' ? [files['/system/sk.bin']] : []) : [rom]);
     Levels.attach(g, lock, Codes.family());
     Instr.attach();
     toast(lock ? 'Locked onto Sonic & Knuckles' : 'Ready');
@@ -345,10 +476,16 @@ async function play(g, lock) {
   }
 }
 const sig = d => d ? d.length + ':' + Array.from({length: 64}, (_, i) => d[Math.floor(i * d.length / 64)]).join('.') + ':' + d.reduce((a, b, i) => (a + b * (i % 251 + 1)) | 0, 0) : '';
-async function syncSram() {
-  const M = Emu.M; if (!M || !Emu.g || !M.E) return;
+const sigObj = o => Object.keys(o || {}).sort().map(k => k + '=' + sig(o[k])).join('|');
+async function syncSram(finalBrams) {
+  const M = Emu.M, g = Emu.g; if (!M || !g || (!M.alive && !finalBrams)) return;
   try {
-    const d = M.getSram(); if (!d) return;
+    if (g.type === 'cd') {
+      const b = finalBrams || await M.brams(); const s = sigObj(b);
+      if (Object.keys(b).length && s !== Emu.sramSig) { Emu.sramSig = s; await DB.put('sram', keyOf(), b); }
+      return;
+    }
+    const d = await M.getSram(); if (!d) return;
     const s = sig(d);
     if (s !== Emu.sramSig) { Emu.sramSig = s; await DB.put('sram', keyOf(), d); }
   } catch (e) {}
@@ -359,12 +496,12 @@ async function quit(force) {
   clearInterval(Emu.timer); clearInterval(Emu.fpsT); $('#fps').classList.add('hide');
   releaseAll();
   Instr.detach();
-  if (M && M.E && !force) {
-    await syncSram();
+  if (M && M.alive && !force) {
+    if (g.type !== 'cd') await syncSram();
     const shot = await grabShot();
     if (shot && g) { g.shot = shot; await DB.put('games', g.id, g); }
   }
-  if (M) { try { M.destroy(); } catch (e) {} }
+  if (M) { try { const b = await M.destroy(); if (g && g.type === 'cd' && !force) await syncSram(b); } catch (e) {} }
   Emu.M = null; Emu.g = null; Emu.ff = Emu.rw = false; Emu.paused = false;
   $('#cv')?.remove(); closeSheet(true); editMode(false);
   $('#play').classList.add('hide'); $('#lib').classList.remove('hide');
@@ -401,7 +538,7 @@ function fpsTick() {
 async function saveState(slot) {
   if (!Emu.M) return;
   try {
-    const data = Emu.M.saveState();
+    const data = await Emu.M.saveState();
     const png = await grabShot();
     await DB.put('states', keyOf() + ':' + slot, {data, png, t: Date.now(), engine: ENGINE});
     toast(slot === 'q' ? 'Quick-saved' : `Saved to slot ${slot}`);
@@ -413,7 +550,7 @@ async function loadState(slot) {
   const s = await DB.get('states', keyOf() + ':' + slot);
   if (!s) { toast(slot === 'q' ? 'No quick save yet' : 'That slot is empty'); return; }
   if (s.engine !== ENGINE) { toast('That state is from the old engine and can’t be loaded'); return; }
-  if (!Emu.M.loadState(s.data)) { toast('Could not load that state'); return; }
+  if (!(await Emu.M.loadState(s.data))) { toast('Could not load that state'); return; }
   toast(slot === 'q' ? 'Quick-loaded' : `Loaded slot ${slot}`);
   return true;
 }
@@ -633,15 +770,13 @@ const Codes = (() => {
     for (let b = 0; b < n; b++) { const blk = d.subarray(512 + b * 16384, 512 + (b + 1) * 16384); for (let i = 0; i < 8192; i++) { out[b * 16384 + i * 2 + 1] = blk[i]; out[b * 16384 + i * 2] = blk[i + 8192]; } }
     return out; };
   function attach(roms) { seq = []; shield = null; for (const r of roms) { if (r && (shield = scan(plain(r)))) break; } }
-  function give() {
+  async function give() {
     const M = Emu.M; if (!M || !shield) return;
-    if (M.r8(RAM.gameMode) !== 0x0C || !M.r32(RAM.player) || M.r8(RAM.player + 5) !== 2) { toast('Shields only work while you’re in a level'); return; }
-    if (M.r8(RAM.superFlag)) { toast('You’re already super'); return; }
-    const underwater = M.r8(RAM.player + 0x2A) & 0x40;
-    const bit = underwater ? 6 : (ZONE[M.r8(RAM.zone)] ?? 5), s = shield[bit];
-    M.w8(RAM.player + 0x2B, (M.r8(RAM.player + 0x2B) & 0x8E) | 1 | (1 << bit));
-    M.w32(s.slot, s.obj);
-    M.w16(s.parent, RAM.player & 0xFFFF);
+    const [mode, pl, routine, sup, status, sec, zone] = await M.mem([['r8', RAM.gameMode], ['r32', RAM.player], ['r8', RAM.player + 5], ['r8', RAM.superFlag], ['r8', RAM.player + 0x2A], ['r8', RAM.player + 0x2B], ['r8', RAM.zone]]);
+    if (mode !== 0x0C || !pl || routine !== 2) { toast('Shields only work while you’re in a level'); return; }
+    if (sup) { toast('You’re already super'); return; }
+    const bit = (status & 0x40) ? 6 : (ZONE[zone] ?? 5), sh = shield[bit];
+    await M.mem([['w8', RAM.player + 0x2B, (sec & 0x8E) | 1 | (1 << bit)], ['w32', sh.slot, sh.obj], ['w16', sh.parent, RAM.player & 0xFFFF]]);
     toast(SHIELDS[bit]);
   }
   function input(idx) {
@@ -672,62 +807,67 @@ const Levels = (() => {
   function attach(g, lock, family) {
     mode = !family ? null : g.kind === 's3k' || (lock && g.kind === 's3') ? 'full' : g.kind === 's3' ? 's3' : g.kind === 'sk' ? 'sk' : 'full';
   }
-  const M = () => Emu.M;
-  const inLevel = () => M() && M().r8(R.gameMode) === 0x0C;
-  const charKey = () => { const p = M().r16(R.playerMode); return p === 3 ? 'knux' : p === 2 ? 'tails' : 'sonic'; };
+  let st = {mode: 0, za: 0, pm: 0};                       // cached game state for the menu
+  async function refresh() {
+    if (!Emu.M || !mode) return;
+    const [m, za, pm] = await Emu.M.mem([['r8', R.gameMode], ['r16', R.zoneAct], ['r16', R.playerMode]]);
+    st = {mode: m, za, pm};
+  }
+  const inLevel = () => st.mode === 0x0C;
+  const charKey = () => st.pm === 3 ? 'knux' : st.pm === 2 ? 'tails' : 'sonic';
   function route() {
-    if (!mode || !M()) return [];
+    if (!mode) return [];
     if (mode === 's3') return S3_ZONES;
     const tail = ENDGAME[charKey()];
     if (mode === 'sk') return [...SK_ZONES, ...tail];
     return [...S3_ZONES, ...SK_ZONES, ...tail];
   }
-  const current = () => M().r16(R.zoneAct);
+  const current = () => st.za;
   function next() { const r = route(), i = r.indexOf(current()); return i >= 0 && i < r.length - 1 ? r[i + 1] : null; }
-  // ---- saving, as the game's SaveGame would after beating the act before `target`
-  function writeSave(kind) {
-    const m = M(), sv = SAVE[kind], sram = m.sramView(); if (!sram) return;
-    let ck = 0; const words = [];
-    for (let i = 0; i < sv.words - 1; i++) { const w = m.r16(sv.data + i * 2); words.push(w); ck ^= w; const c = ck & 1; ck >>>= 1; if (c) ck ^= 0x8810; }
-    m.w16(sv.data + (sv.words - 1) * 2, ck); words.push(ck);
-    for (const base of sv.sram) words.forEach((w, i) => { sram[(base + i * 4) & 0xFFFF] = w >> 8; sram[(base + i * 4 + 2) & 0xFFFF] = w & 0xFF; });
-  }
-  function saveProgress(target) {
-    const m = M(), r = route(), ti = r.indexOf(target);
+  const ck16 = words => { let c = 0; for (const w of words) { c ^= w; const b = c & 1; c >>>= 1; if (b) c ^= 0x8810; } return c; };
+  // as the game's SaveGame would after beating the act before `target`: edits the slot inside Saved_data, re-checksums, writes SRAM + backup
+  async function saveProgress(target) {
+    const M = Emu.M, r = route(), ti = r.indexOf(target);
     if (ti <= 0) return false;
-    const prev = r[ti - 1]; if ((prev >> 8) === (target >> 8)) return false;   // same zone: nothing new to save
-    if (mode === 'full') {
-      if (m.r16(R.skAlone)) return false;
-      const slot = m.r32(SAVE.sk.ptr); if (!slot) return false;
-      let code = NEXT_SK[((prev >> 8) * 2 + (prev & 1))] || 0; if (!code) return false;
-      const cur = m.r8(slot + 3);
-      if (code <= cur && !(m.r8(slot) & 3)) return false;                     // never move a save backwards
-      if ((m.r8(slot) & 3) && code < cur) return false;
-      if (m.r8(slot) & 3) m.w8(slot, m.r8(slot) & 0xFC);
-      m.w8(slot + 3, code);
-      const pm = m.r16(R.playerMode), chaos = m.r8(R.chaos), sup = m.r8(R.superEm);
-      const done = pm === 3 ? code >= 0xC : pm === 2 ? code >= 0xD : (code > 0xD || (code === 0xD && chaos < 7));
-      if (done) m.w8(slot, chaos < 7 ? 1 : sup < 7 ? 2 : 3);
-      m.w16(slot + 4, 0);
-      const lives = Math.min(99, m.r8(R.lives)); m.w8(slot + 8, lives); m.w8(R.lives, lives);
-      writeSave('sk'); m.w32(R.specialRings, 0);
-      return true;
+    const prev = r[ti - 1]; if ((prev >> 8) === (target >> 8)) return false;
+    const kind = mode === 'full' ? 'sk' : mode === 's3' ? 's3' : null; if (!kind) return false;
+    if (kind === 's3' && !(prev & 0xFF)) return false;
+    const sv = SAVE[kind];
+    const [skAlone, slot, chaos, sup, livesRaw] = await M.mem([['r16', R.skAlone], ['r32', sv.ptr], ['r8', R.chaos], ['r8', R.superEm], ['r8', R.lives]]);
+    if (kind === 'sk' && skAlone) return false;
+    if (!slot || slot < sv.data || slot >= sv.data + sv.words * 2) return false;
+    const words = await M.mem(Array.from({length: sv.words}, (_, i) => ['r16', sv.data + i * 2]));
+    const off = slot - sv.data;
+    const rb = o => { const a = off + o, w = words[a >> 1]; return (a & 1) ? w & 0xFF : w >> 8; };
+    const wb = (o, v) => { const a = off + o, i = a >> 1; words[i] = (a & 1) ? (words[i] & 0xFF00) | (v & 0xFF) : (words[i] & 0xFF) | ((v & 0xFF) << 8); };
+    const lives = Math.min(99, livesRaw);
+    if (kind === 'sk') {
+      const code = NEXT_SK[((prev >> 8) * 2 + (prev & 1))] || 0; if (!code) return false;
+      const cur = rb(3), flags = rb(0);
+      if (!(flags & 3) && code <= cur) return false;            // never move a save backwards
+      if ((flags & 3) && code < cur) return false;
+      if (flags & 3) wb(0, flags & 0xFC);
+      wb(3, code);
+      const pm = st.pm, done = pm === 3 ? code >= 0xC : pm === 2 ? code >= 0xD : (code > 0xD || (code === 0xD && chaos < 7));
+      if (done) wb(0, chaos < 7 ? 1 : sup < 7 ? 2 : 3);
+      wb(4, 0); wb(5, 0); wb(8, lives);
+    } else {
+      const code = NEXT_S3[prev >> 8]; if (code === undefined || rb(3) > 6 || code <= rb(3)) return false;
+      wb(3, code); wb(7, 0); wb(1, 0);
     }
-    if (mode === 's3') {
-      if (!(prev & 0xFF)) return false;
-      const slot = m.r32(SAVE.s3.ptr); if (!slot) return false;
-      const code = NEXT_S3[prev >> 8]; if (code === undefined || m.r8(slot + 3) > 6 || code <= m.r8(slot + 3)) return false;
-      m.w8(slot + 3, code); m.w8(slot + 7, 0); m.w8(slot + 1, 0);
-      writeSave('s3'); m.w32(R.specialRings, 0);
-      return true;
-    }
-    return false;
+    words[sv.words - 1] = ck16(words.slice(0, sv.words - 1));
+    const ops = words.map((w, i) => ['w16', sv.data + i * 2, w]);
+    ops.push(['w32', R.specialRings, 0]); if (kind === 'sk') ops.push(['w8', R.lives, lives]);
+    await M.mem(ops);
+    const sram = []; for (const base of sv.sram) words.forEach((w, i) => { sram.push([base + i * 4, w >> 8], [base + i * 4 + 2, w & 0xFF]); });
+    await M.sramWrite(sram);
+    return true;
   }
-  function go(target) {
-    const m = M(); if (!m || !inLevel()) { toast('Level skip works while you’re in a level'); return false; }
-    const saved = saveProgress(target);
-    m.w16(R.zoneAct, target); m.w16(R.apparent, target);           // StartNewLevel
-    m.w16(R.restart, 1); m.w8(R.starpost, 0); m.w8(R.bonusEntry, 0);
+  async function go(target) {
+    await refresh();
+    if (!Emu.M || !inLevel()) { toast('Level skip works while you’re in a level'); return false; }
+    const saved = await saveProgress(target);
+    await Emu.M.mem([['w16', R.zoneAct, target], ['w16', R.apparent, target], ['w16', R.restart, 1], ['w8', R.starpost, 0], ['w8', R.bonusEntry, 0]]);   // StartNewLevel
     if (saved) syncSram();
     toast(label(target) + (saved ? ' · progress saved' : ''));
     return true;
@@ -743,10 +883,10 @@ const Levels = (() => {
   function click(e) {
     const b = e.target.closest('[data-lv]'); if (!b) return false;
     const t = b.dataset.lv === 'next' ? next() : +b.dataset.lv;
-    if (t !== null && go(t)) closeSheet();
+    if (t !== null) go(t).then(ok => { if (ok) closeSheet(); });
     return true;
   }
-  return {attach, get on() { return !!mode; }, html, click};
+  return {attach, refresh, get on() { return !!mode; }, html, click};
 })();
 
 /* ---------------- instruments drawer ---------------- */
@@ -763,10 +903,10 @@ const Instr = (() => {
   async function attach() {
     key = keyOf(); sel = null; lastN = -1; lit.clear(); prevKeys.clear();
     map = (await DB.get('files', 'instr:' + key)) || {};
-    const M = Emu.M; if (!M || !M.E || !M.E.hd_instr_set) { $('#bIns').classList.add('hide'); return; }
+    const M = Emu.M; if (!M) { $('#bIns').classList.add('hide'); return; }
     $('#bIns').classList.remove('hide');
     for (const [fp, e] of Object.entries(map)) { const r = regsFor(e); if (r) M.setInstrument(parseInt(fp, 16), r); }
-    M.E.hd_instr_enable(S.instrOn === false ? 0 : 1);
+    M.instrEnable(S.instrOn !== false);
     $('#insOn').setAttribute('aria-checked', String(S.instrOn !== false));
   }
   function detach() { show(false); key = null; }
@@ -775,9 +915,9 @@ const Instr = (() => {
     clearInterval(timer);
     if (on) { lastN = -1; render(); timer = setInterval(poll, 120); }
   }
-  function render() {
+  async function render() {
     const M = Emu.M; if (!M) return;
-    const all = M.instruments(); lastN = all.length;
+    const all = await M.instruments(); lastN = all.length;
     const swapped = all.filter(x => map[hex(x.fp)]).length;
     $('#insSub').textContent = all.length ? `${all.length} heard so far${swapped ? ` · ${swapped} swapped` : ''}` : 'Listening…';
     if (!all.length) { list.innerHTML = '<p class="iempty">Play some music — each FM instrument shows up here the first time the game uses it. Drums, voices and the PSG beeps aren’t FM, so they don’t appear.</p>'; return; }
@@ -798,9 +938,12 @@ const Instr = (() => {
         ${e ? `<span class="swp">${esc(label(e))}</span>` : ''}</button>${pick}</div>`;
     }).join('');
   }
-  function poll() {
-    const M = Emu.M; if (!M || !open) return;
-    const all = M.instruments(), now = performance.now();
+  let polling = false;
+  async function poll() {
+    const M = Emu.M; if (!M || !open || polling) return;
+    polling = true; let all; try { all = await M.instruments(); } catch (e) { all = []; } polling = false;
+    if (!open) return;
+    const now = performance.now();
     if (all.length !== lastN) { all.forEach(x => prevKeys.set(hex(x.fp), x.keyons)); render(); return; }
     for (const x of all) {
       const k = hex(x.fp), p = prevKeys.get(k);
@@ -818,7 +961,7 @@ const Instr = (() => {
       const [kind, v] = u.dataset.use.split(':');
       let entry, r;
       if (kind === 'p') { entry = {preset: v}; r = regsFor(entry); }
-      else { const src = M.instruments().find(y => hex(y.fp) === v); if (!src) return; r = B.normalize(src.regs); entry = {regs: [...r], name: `Instrument ${M.instruments().indexOf(src) + 1}`, src: v}; }
+      else { const list = await M.instruments(), src = list.find(y => hex(y.fp) === v); if (!src) return; r = B.normalize(src.regs); entry = {regs: [...r], name: `Instrument ${list.indexOf(src) + 1}`, src: v}; }
       M.setInstrument(parseInt(sel, 16), r); map[sel] = entry; await persist(); render();
       toast(`${label(entry)} — plays from the next note`); return;
     }
@@ -831,7 +974,7 @@ const Instr = (() => {
   $('#insOn').onclick = () => {
     S.instrOn = S.instrOn === false; saveS();
     $('#insOn').setAttribute('aria-checked', String(S.instrOn));
-    if (Emu.M) Emu.M.E.hd_instr_enable(S.instrOn ? 1 : 0);
+    if (Emu.M) Emu.M.instrEnable(S.instrOn);
     toast(S.instrOn ? 'Swaps on' : 'Swaps off — original instruments');
   };
   return {attach, detach, show, get open() { return open; }};
@@ -890,6 +1033,11 @@ function chipHTML(inGame) {
   return `<div class="sec">Sound chip</div><p class="sub" style="margin:2px 0 8px">Genesis models shipped with different FM chips. ${inGame ? 'Switches live.' : 'Applies to every game.'}</p>
     <div class="list chips">${CHIPS.map(([v, n, d, heavy]) => `<button class="item" data-set="chip" data-v="${esc(v)}" aria-pressed="${S.chip === v}"><span class="dot"></span><span>${esc(n)}${heavy ? ' <i class="heavy">Heavy</i>' : ''}<small>${esc(d)}${heavy ? ' Much more work for the phone — may stutter on older iPhones. Use the speed meter to check.' : ''}</small></span></button>`).join('')}</div>`;
 }
+async function biosHTML() {
+  const rows = [];
+  for (const [k, label, full] of BIOS) { const d = await DB.get('files', 'bios:' + k); rows.push(`<div class="field"><div class="lb">${esc(label)}<small>${esc(full)} · ${d ? 'Added (' + Math.round(d.length / 1024) + ' KB)' : 'Not added'}</small></div><label class="btn">${d ? 'Replace' : 'Add'}<input type="file" class="hide" data-bios="${k}"></label></div>`); }
+  return `<div class="sec">Sega CD BIOS</div><p class="sub" style="margin:2px 0 4px">Sega CD games need the console’s own BIOS, which isn’t included. Add a dump of yours for each region you play.</p>${rows.join('')}`;
+}
 function systemHTML(inGame) {
   return `<div class="field"><div class="lb">Region<small>${inGame ? 'Changing it resets the console' : 'Auto reads the cartridge'}</small></div>${seg('region', [['auto', 'Auto'], ['ntsc-u', 'US'], ['ntsc-j', 'Japan'], ['pal', 'Europe']])}</div>
     <div class="field"><div class="lb">Remove sprite limit<small>Stops sprite flicker. A few games use the limit on purpose.</small></div>${tog('sprites')}</div>
@@ -915,7 +1063,7 @@ function bindSettings(el, inGame, rerender) {
       const k = s.dataset.set; let v = s.dataset.v; if (k === 'ffSpeed') v = +v;
       S[k] = v; saveS();
       if (['shader', 'integer', 'ffSpeed', 'ffAudio', 'audio', 'rewind'].includes(k)) applyEngineSettings();
-      if (k === 'pad' && Emu.M) Emu.M.E.retro_set_controller_port_device(0, padDevice());
+      if (k === 'pad' && Emu.M) Emu.M.setPad(padDevice());
       if (k === 'ffSpeed') ffLabel();
       if (k === 'chip') { if (Emu.M) Emu.M.setVar('genesis_plus_gx_ym2612', v); if (CHIPS.find(c => c[0] === v)?.[3]) toast('Accurate chip on — watch for stutter'); }
       if (k === 'region' && Emu.M) { Emu.M.setVar('genesis_plus_gx_region_detect', v); Emu.M.reset(); toast('Console reset for new region'); }
@@ -941,6 +1089,12 @@ function bindSettings(el, inGame, rerender) {
   });
   el.addEventListener('change', async e => {
     if (e.target.matches('[data-lk]')) { S.lockId = e.target.value || null; saveS(); renderLib(); rerender(); }
+    if (e.target.matches('[data-bios]')) {
+      const f = e.target.files[0]; if (!f) return;
+      const d = new Uint8Array(await f.arrayBuffer());
+      if (d.length < 0x10000 || d.length > 0x80000) { toast('That doesn\u2019t look like a Sega CD BIOS (expected about 128 KB)'); return; }
+      await DB.put('files', 'bios:' + e.target.dataset.bios, d); toast('BIOS added'); rerender(); return;
+    }
     if (e.target.matches('[data-sk2]')) { const f = e.target.files[0]; if (f) { await DB.put('files', 'sk2chip', new Uint8Array(await f.arrayBuffer())); toast('Sonic 2 patch ROM saved'); rerender(); } }
   });
   renderMap();
@@ -948,7 +1102,7 @@ function bindSettings(el, inGame, rerender) {
 let libTab = 'display';
 async function libSettings() {
   const tabs = [['display', 'Display'], ['controls', 'Controls'], ['system', 'System'], ['lockon', 'Lock-on']];
-  const body = libTab === 'display' ? displayHTML(false) : libTab === 'controls' ? controlsHTML(false) : libTab === 'system' ? systemHTML(false) : await lockHTML();
+  const body = libTab === 'display' ? displayHTML(false) : libTab === 'controls' ? controlsHTML(false) : libTab === 'system' ? systemHTML(false) + await biosHTML() : await lockHTML();
   const el = sheet(`<h3>Settings</h3><div class="tabs" role="tablist">${tabs.map(([k, l]) => `<button role="tab" data-tab="${k}" aria-selected="${k === libTab}">${l}</button>`).join('')}</div><div>${body}</div>`, () => { waitMap = null; });
   el.querySelector('.tabs').addEventListener('click', e => { const t = e.target.closest('[data-tab]'); if (t) { libTab = t.dataset.tab; waitMap = null; libSettings(); } });
   bindSettings(el, false, libSettings);
@@ -969,7 +1123,7 @@ async function gameMenu() {
     body = `<p class="sub">Quick save: ${q ? esc(ago(q.t)) : 'empty'} — use the top-bar buttons. Saving over a used slot needs a second tap.</p>
       <div class="slots">${rows.map(([i, s]) => `<div class="slot"><div class="th" ${s && s.png ? `style="background-image:url(${blobUrl(s.png)})"` : ''}>${s ? '' : 'Empty'}</div>
       <div class="in"><b>Slot ${i}</b><span>${s ? (s.engine === ENGINE ? esc(ago(s.t)) : 'Old engine') : ''}</span><div class="acts"><button data-sv="${i}" ${s ? 'data-used="1"' : ''}>Save</button><button data-ld="${i}" ${s && s.engine === ENGINE ? '' : 'disabled'}>Load</button></div></div></div>`).join('')}</div>`;
-  } else body = gameTab === 'level' ? Levels.html() : gameTab === 'display' ? displayHTML(true) : gameTab === 'controls' ? controlsHTML(true) : systemHTML(true);
+  } else if (gameTab === 'level') { await Levels.refresh(); body = Levels.html(); } else body = gameTab === 'level' ? Levels.html() : gameTab === 'display' ? displayHTML(true) : gameTab === 'controls' ? controlsHTML(true) : systemHTML(true);
   const el = sheet(`<h3>${esc(Emu.g.name)}${Emu.lock ? ' + S&amp;K' : ''}</h3><p class="sub">Paused</p>
     <div class="tabs" role="tablist">${tabs.map(([k, l]) => `<button role="tab" data-tab="${k}" aria-selected="${k === gameTab}">${l}</button>`).join('')}</div><div>${body}</div>
     <div class="row" style="margin-top:16px"><button class="btn red" data-act="resume" style="flex:1">Resume</button></div>`, () => { waitMap = null; pause(false); });

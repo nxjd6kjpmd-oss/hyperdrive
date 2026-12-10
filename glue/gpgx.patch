@@ -89,3 +89,16 @@ index dc09189..3a4068f 100644
        fm_read = YM2612_Read;
      }
    }
+diff --git a/libretro/libretro.c b/libretro/libretro.c
+index 91efcf2..8b49532 100644
+--- a/libretro/libretro.c
++++ b/libretro/libretro.c
+@@ -1132,6 +1132,8 @@ static void bram_load(void)
+     }
+ }
+ 
++static void bram_save(void);
++void hd_bram_save(void) { bram_save(); }
+ static void bram_save(void)
+ {
+     RFILE *fp;
