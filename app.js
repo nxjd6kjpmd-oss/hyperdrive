@@ -787,6 +787,190 @@ const Codes = (() => {
   return {attach, input, family: () => !!shield};
 })();
 
+/* ---------------- Sonic CD: level skip, level select, good futures ----------------
+   Sonic CD's main program (IPX) runs every level as a subroutine from a fixed chain of
+   zone routines in work RAM. The code is found by pattern, not by fixed address, so it
+   works on any region's disc. Moving to another act edits that chain's return addresses
+   on the 68000 stack and lets the current level exit the way the results screen does
+   (levelRestart = 2); changing the time period goes through the game's own time-warp path,
+   minus the warp cutscene. Variable addresses are from the Sonic CD disassembly. */
+const SCD = (() => {
+  const V = {restart: 0xFF1502, zoneAct: 0xFF1506, lives: 0xFF1508, spawn: 0xFF1522, tz: 0xFF152E, gf: 0xFF156A, proj: 0xFF156D,
+    special: 0xFF156E, amy: 0xFF1577, checkpoint: 0xFF158E, gff: 0xFF1590, started: 0xFF1957, ta: 0xFF0F01, saved: 0xFF0F02,
+    taUnlock: 0xFF0F18, gfs: 0xFF0F1A, title: 0xFF0F1D, stones: 0xFF0F20, paused: 0xFFF63A};
+  const ZN = ['Palmtree Panic', 'Collision Chaos', 'Tidal Tempest', 'Quartz Quadrant', 'Wacky Workbench', 'Stardust Speedway', 'Metallic Madness'];
+  const PER = {past: [0, 'Past'], present: [1, 'Present'], good: [2, 'Good Future'], bad: [2, 'Bad Future']};
+  let K = null, st = {}, per = 'present', pending = null, pollT = 0;
+  const match = g => g.type === 'cd' && /sonic/i.test(g.name) && /\bcd\b/i.test(g.name);
+  function attach() { K = null; st = {}; per = 'present'; pending = null; clearInterval(pollT); }
+  // find the IPX routines by their instructions
+  function scan(b) {
+    const w = i => (b[i] << 8) | b[i + 1], l = i => ((w(i) << 16) | w(i + 2)) >>> 0, s16 = x => x << 16 >> 16, A = i => 0xFF0000 + i;
+    const k = {runR: {}, site: {}};
+    for (let i = 0; i < b.length - 12; i += 2) {
+      if (w(i) !== 0x41FA) continue;                                   // lea  xxSubCmds(pc),a0
+      let za = -1;
+      if (w(i + 4) === 0x33FC && l(i + 8) === V.zoneAct) za = w(i + 6);  // move.w #$za,zoneAct
+      else if (w(i + 4) === 0x4279 && l(i + 6) === V.zoneAct) za = 0;    // clr.w zoneAct
+      if (za >= 0 && (za >> 8) < 7 && (za & 0xFF) < 3 && !k.runR[za]) k.runR[za] = {addr: A(i), table: A(i + 2 + s16(w(i + 2)))};
+    }
+    for (let i = 0; i < b.length - 8; i += 2) {
+      if (w(i) === 0x2F08 && w(i + 2) === 0x33C0 && l(i + 4) === 0xA12010) k.runMMD = A(i);
+      if (w(i) === 0x4E90 && w(i + 2) === 0x13C0) k.jsrRet = A(i + 2);
+      if (w(i) === 0x205F && w(i + 2) === 0x4E75 && !k.rts) k.rts = A(i + 2);
+      if (i >= 2 && w(i) === 0x33F9 && l(i + 2) === V.saved && (w(i - 2) >> 8) === 0x61) k.writeSave = A(i - 2);
+    }
+    for (let i = 0; i < b.length - 16; i += 2) {
+      if (w(i) !== 0x6100) continue;
+      const t = A(i + 2 + s16(w(i + 2)));
+      for (const za in k.runR) if (k.runR[za].addr === t) k.site[za] = A(i);
+      if (t === k.runMMD && w(i + 4) === 0x4A39 && l(i + 6) === V.lives) {
+        const bt = w(i + 10) >> 8;
+        if (bt === 0x67 && !k.retLevel) {
+          k.retLevel = A(i + 4);
+          for (let j = i + 4; j < Math.min(b.length - 6, i + 80); j += 2) if (w(j) === 0x1239 && l(j + 2) === V.tz) { k.mid = A(j); break; }
+        } else if (bt === 0x66 && !k.retBoss) k.retBoss = A(i + 4);
+      }
+    }
+    k.ok = Object.keys(k.runR).length === 21 && Object.keys(k.site).length === 21 && !!(k.runMMD && k.jsrRet && k.rts && k.writeSave && k.retLevel && k.retBoss && k.mid);
+    k.siteRet = new Set(Object.values(k.site).map(a => a + 4));
+    return k;
+  }
+  async function refresh() {
+    const M = Emu.M; if (!M) return;
+    if (!K || !K.ok) { const [b] = await M.mem([['blk', 0xFF0000, 0x1000]]); K = scan(b); }
+    if (!K.ok) { st = {}; return; }
+    const [cands] = await M.mem([['find32', 0, K.jsrRet]]);
+    let s = 0, kind = null;
+    for (const c of cands) {
+      const [r8, r12] = await M.mem([['r32', c + 8], ['r32', c + 12]]);
+      const kd = r8 === K.retLevel ? 'level' : r8 === K.retBoss ? 'boss' : null;
+      if (kd && K.siteRet.has(r12)) { s = c; kind = kd; break; }
+    }
+    const v = await M.mem([['r16', V.zoneAct], ['r8', V.tz], ['r8', V.gf], ['r8', V.gff], ['r8', V.started], ['r8', V.ta], ['r8', V.lives], ['r8', V.saved], ['r8', V.taUnlock], ['r8', V.gfs], ['r8', V.title], ['r8', V.stones]]);
+    const [za, tz, gf, gff, started, ta, lives, saved, taUnlock, gfs, title, stones] = v;
+    st = {s, kind, za, tz, gf, gff, started, ta, lives, saved, taUnlock, gfs, title, stones};
+  }
+  const ready = () => K && K.ok && st.s && st.started === 1 && !st.ta && st.lives > 0;
+  const Z = () => st.za >> 8, Ac = () => st.za & 0xFF;
+  function curPeriod() { const a = Ac(), t = st.tz & 0x7F; if (a === 2) return st.gf ? 'good' : 'bad'; return t === 0 ? 'past' : t === 1 ? 'present' : st.gf ? 'good' : 'bad'; }
+  const label = (za, p) => `${ZN[za >> 8]} · Act ${(za & 0xFF) + 1}${p ? ' · ' + PER[p][1] : ''}`;
+  function nextOf(za) { const z = za >> 8, a = za & 0xFF; return a < 2 ? za + 1 : z < 6 ? (z + 1) << 8 : null; }
+  // the jump itself; opts.gff / opts.gf / opts.extra let a skip carry over what the results screen would
+  async function jump(tz, p, opts = {}) {
+    const M = Emu.M, z = tz >> 8, a = tz & 0xFF, s = st.s;
+    const ops = [['if32', s, K.jsrRet]];
+    let saved = false;
+    if (z > st.saved && st.saved < 7) {                                // forward: progress as if the zones in between were beaten
+      ops.push(['w8', V.saved, z], ['w8', V.taUnlock, Math.max(st.taUnlock, 3 * z)]);
+      if (z >= 1) ops.push(['w8', V.title, st.title | 0x60]);
+      saved = true;
+    }
+    ops.push(['w8', V.checkpoint, 0], ['w8', V.proj, 0], ['w8', V.special, 0], ['w8', V.spawn, 0], ['w16', V.paused, 0]);
+    if (z === 1 && a < 2) ops.push(['w8', V.amy, 0]);
+    if (opts.extra) ops.push(...opts.extra);
+    const good = p === 'good' ? 1 : 0;
+    let follow = null;
+    if (a === 2) {
+      ops.push(['w8', V.gf, good], ['w8', V.gff, 0], ['w8', V.tz, 2], ['w32', s + 8, K.writeSave], ['w32', s + 12, K.site[tz]], ['w16', V.restart, 2]);
+    } else if (p === 'present' || saved) {
+      ops.push(['w8', V.gff, opts.gff || 0], ['w8', V.gf, opts.gf || 0], ['w8', V.tz, 1], ['w32', s + 8, K.writeSave], ['w32', s + 12, K.site[tz]], ['w16', V.restart, 2]);
+      if (p !== 'present') follow = {tz, p};                           // the game saves first, then the period switch follows
+    } else {
+      ops.push(['w8', V.gff, opts.gff || 0], ['w8', V.gf, good], ['w16', V.zoneAct, tz], ['w8', V.tz, 0x80 | PER[p][0]],
+        ['w32', s + 4, K.runR[tz].table], ['w32', s + 8, K.mid], ['w32', s + 12, K.site[tz] + 4], ['w16', V.restart, 1]);
+    }
+    const r = await M.mem(ops);
+    if (!r[0]) { toast('The level changed before the jump; try again'); return false; }
+    if (follow) await follow_(follow);
+    toast(label(tz, a === 2 ? p : p) + (saved ? ' · progress saved' : ''));
+    return true;
+  }
+  // switch the running act's time period through the warp path (no cutscene)
+  async function periodSwitch(p) {
+    const s = st.s;
+    const r = await Emu.M.mem([['if32', s, K.jsrRet], ['if32', s + 8, K.retLevel], ['w8', V.tz, 0x80 | PER[p][0]], ['w8', V.gf, p === 'good' ? 1 : p === 'bad' ? 0 : st.gf],
+      ['w8', V.spawn, 0], ['w8', V.checkpoint, 0], ['w16', V.paused, 0], ['w32', s + 8, K.mid], ['w16', V.restart, 1]]);
+    return !!(r[0] && r[1]);
+  }
+  function follow_(f) {
+    pending = {...f, t: Date.now()}; clearInterval(pollT);
+    pollT = setInterval(async () => {
+      if (!Emu.M || !pending) { clearInterval(pollT); return; }
+      if (Emu.paused) return;
+      if (Date.now() - pending.t > 30000) { clearInterval(pollT); pending = null; toast('Couldn’t switch the time period; pick it again from the Level tab'); return; }
+      try {
+        await refresh();
+        if (ready() && st.kind === 'level' && st.za === pending.tz) { const p = pending.p; pending = null; clearInterval(pollT); if (await periodSwitch(p)) toast(label(st.za, p)); }
+      } catch (e) {}
+    }, 300);
+  }
+  async function skip() {
+    await refresh(); if (!ready()) return false;
+    const za = st.za, n = nextOf(za); if (n === null) return false;
+    const a = za & 0xFF, z = za >> 8, all = st.stones === 0x7F;
+    if (a < 2) {                                                        // what the results screen does with the good future flags
+      const gff = st.gff | (st.gf ? 1 << a : 0), gf = gff === 3 || all ? 1 : 0;
+      return jump(n, a === 1 ? (gf ? 'good' : 'bad') : 'present', {gff, gf});
+    }
+    const extra = [['w8', V.taUnlock, Math.max(st.taUnlock, 3 * (z + 1))]];   // what the zone routine does after Act 3
+    if (st.gf) extra.push(['w8', V.gfs, st.gfs | (1 << z)]);
+    if (z === 0) extra.push(['w8', V.title, st.title | 0x60]);
+    return jump(n, 'present', {extra});
+  }
+  async function goodZone() {
+    await refresh(); if (!ready()) return false;
+    const s = st.s, z = Z(), a = Ac();
+    if (a === 2) {
+      if (st.gf) { toast('Act 3 is already in the good future'); return false; }
+      const r = await Emu.M.mem([['if32', s, K.jsrRet], ['w8', V.gf, 1], ['w8', V.tz, 2], ['w8', V.checkpoint, 0], ['w8', V.spawn, 0], ['w16', V.paused, 0],
+        ['w32', s + 8, K.rts], ['w32', s + 12, K.site[st.za]], ['w16', V.restart, 2]]);
+      if (r[0]) toast(ZN[z] + ' · good future · Act 3 restarts');
+      return !!r[0];
+    }
+    await Emu.M.mem([['w8', V.gff, 3], ['w8', V.gf, 1]]);
+    if ((st.tz & 0x7F) === 2 && !st.gf) { await periodSwitch('good'); toast(ZN[z] + ' · good future · this act restarts in the good future'); }
+    else toast(ZN[z] + ' · good future · this act and Act 3');
+    return true;
+  }
+  function msg() {
+    if (!K || !K.ok) return 'Hyperdrive couldn’t find Sonic CD’s game code in memory. Start the game first; this works with the retail Sonic CD discs.';
+    if (st.ta) return 'The level tools work in a normal game, not Time Attack.';
+    if (!st.s) return 'Start a zone from New Game or Continue first: skipping and level select work while you’re playing a zone, not on menus, special stages, the stage select or the time warp.';
+    if (st.started !== 1 || st.lives < 1) return 'Wait for the level to start, then try again.';
+    return '';
+  }
+  function html() {
+    const m = msg(); if (m) return `<p class="sub">${esc(m)}</p>`;
+    const za = st.za, n = nextOf(za), a = Ac(), cp = curPeriod();
+    const done = a === 2 ? !!st.gf : st.gff === 3 && !!st.gf;
+    const all = st.stones === 0x7F;
+    return `<p class="sub" style="margin:0 0 10px">Now: ${esc(label(za, cp))}</p>
+      <div class="list" style="margin-bottom:12px">
+        <button class="item" data-scd="next" ${n === null ? 'disabled' : ''}>${I.play}<span>Skip to next act<small>${n === null ? 'This is the last act' : 'Next: ' + esc(label(n))}</small></span></button>
+        <button class="item" data-scd="gf" ${done || all ? 'disabled' : ''}>${I.play}<span>Good future for ${esc(ZN[Z()])}<small>${all ? 'You have every Time Stone, so every zone is already good' : done ? 'Already done for this zone' : a === 2 ? 'Restarts Act 3 in the good future' : 'Counts this zone’s robot generators as destroyed, so this act’s future and Act 3 are good' + ((st.tz & 0x7F) === 2 && !st.gf ? '. You’re in the bad future, so this act restarts' : '')}</small></span></button>
+      </div>
+      <div class="field"><div class="lb">Start in<small>For Acts 1 and 2. Act 3 is always the future: Good Future picks the good one, anything else the bad one.</small></div>
+        <div class="seg" role="group">${Object.entries(PER).map(([k, [, l]]) => `<button data-per="${k}" aria-pressed="${k === per}">${esc(l)}</button>`).join('')}</div></div>
+      <p class="sub" style="margin:10px 0 8px">Level select. Moving forward saves your progress as if you beat the zones in between. Going back leaves your save alone until you finish a zone. Picking Good Future for Act 1 or 2 counts as destroying that act’s generator.</p>
+      <div class="lvl">${ZN.map((name, z) => `<div class="lz"><b>${esc(name)}</b><div class="la">${[0, 1, 2].map(x => `<button data-sl="${(z << 8) | x}" aria-pressed="${((z << 8) | x) === za}">Act ${x + 1}</button>`).join('')}</div></div>`).join('')}</div>`;
+  }
+  function click(e) {
+    const p = e.target.closest('[data-per]'); if (p) { per = p.dataset.per; gameMenu(); return true; }
+    const b = e.target.closest('[data-sl],[data-scd]'); if (!b) return false;
+    (async () => {
+      await refresh(); if (!ready()) { toast(msg() || 'Not in a level'); return; }
+      let ok = false;
+      if (b.dataset.scd === 'next') ok = await skip();
+      else if (b.dataset.scd === 'gf') ok = await goodZone();
+      else { const t = +b.dataset.sl; ok = await jump(t, (t & 0xFF) === 2 ? (per === 'good' ? 'good' : 'bad') : per); }
+      if (ok) closeSheet();
+    })();
+    return true;
+  }
+  return {match, attach, refresh, html, click, _st: () => st, _K: () => K, _jump: jump, _skip: skip, _good: goodZone};
+})();
+
 /* ---------------- level skip + level select (Sonic 3 / S&K / S3&K) ----------------
    Mirrors the game's own StartNewLevel routine and, when moving forward, its SaveGame
    routine (save slot + SRAM with checksum), using addresses from the S3&K disassembly. */
@@ -886,8 +1070,13 @@ const Levels = (() => {
     if (t !== null) go(t).then(ok => { if (ok) closeSheet(); });
     return true;
   }
-  return {attach, refresh, get on() { return !!mode; }, html, click};
+  let scd = false;
+  return {
+    attach(g, lock, family) { scd = SCD.match(g); if (scd) SCD.attach(); attach(g, lock, family); },
+    refresh: () => scd ? SCD.refresh() : refresh(), get on() { return scd || !!mode; },
+    html: () => scd ? SCD.html() : html(), click: e => scd ? SCD.click(e) : click(e)};
 })();
+window.HDSCD = SCD;
 
 /* ---------------- instruments drawer ---------------- */
 const Instr = (() => {

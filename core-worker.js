@@ -193,8 +193,14 @@ const r16 = (r, a) => { a &= 0xFFFE; return r[a] | (r[a + 1] << 8); };
 const w16 = (r, a, v) => { a &= 0xFFFE; r[a] = v & 0xFF; r[a + 1] = (v >> 8) & 0xFF; };
 function memOps(ops) {
   const r = ram(); if (!r) return ops.map(() => 0);
+  let skip = false;   // set by a failed if16/if32 guard: the rest of the batch is not applied
   return ops.map(([op, a, v]) => {
+    if (skip) return null;
     switch (op) {
+      case 'if16': if (r16(r, a) !== v) skip = true; return !skip;
+      case 'if32': if ((((r16(r, a) << 16) | r16(r, a + 2)) >>> 0) !== (v >>> 0)) skip = true; return !skip;
+      case 'blk': { const o = new Uint8Array(v); for (let i = 0; i < v; i++) o[i] = r[((a + i) & 0xFFFF) ^ 1]; return o; }
+      case 'find32': { const out = [], hi = (v >>> 16) & 0xFFFF, lo = v & 0xFFFF; for (let x = 0; x < 0x10000; x += 2) if (r16(r, x) === hi && r16(r, x + 2) === lo) out.push(0xFF0000 + x); return out; }
       case 'r8': return r[(a & 0xFFFF) ^ 1];
       case 'w8': r[(a & 0xFFFF) ^ 1] = v & 0xFF; return 0;
       case 'r16': return r16(r, a);
